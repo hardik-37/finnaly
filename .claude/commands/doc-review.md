@@ -1,0 +1,1 @@
+review the documentation file in the planning folder and add questions ,clarification or feedback to a new section at the end , along with oppurtunity to simplfy 

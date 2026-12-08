@@ -454,3 +454,78 @@ The container is designed to deploy to AWS App Runner, Render, or any container 
 - Portfolio visualization: heatmap renders with correct colors, P&L chart has data points
 - AI chat (mocked): send a message, receive a response, trade execution appears inline
 - SSE resilience: disconnect and verify reconnection
+
+---
+
+## 13. Review: Questions, Clarifications & Simplification Opportunities
+
+*Added by doc review on 2026-12-08. Each item is a gap or a contradiction that the building agents would otherwise have to guess at. Each one suggests a default so work isn't blocked. Once an item is decided, fold the answer into the relevant section above and delete it here.*
+
+### 13.1 Contradictions to resolve
+
+1. **Docker volume: named volume or bind mount?** §11 uses a named volume (`-v finally-data:/app/db`), but the next sentence says "The `db/` directory in the project root maps to `/app/db`", which is a bind mount (`-v ./db:/app/db`). §4 also describes `db/.gitkeep` as the volume mount target. *Suggestion:* choose one. A named volume is simpler and avoids file-permission problems on Windows and macOS, so drop the top-level `db/` directory. A bind mount lets students inspect `finally.db` directly.
+2. **Chart library.** §10 says "Canvas-based charting library preferred (Lightweight Charts or Recharts)", but Recharts is SVG-based. Neither library provides a treemap that fits the heatmap requirement without extra work. *Suggestion:* use Lightweight Charts for the price and P&L line charts, and build the heatmap as a simple CSS/flex or squarified-div layout (or use Recharts `Treemap` only for that). State the choice explicitly.
+3. **`users_profile` has no `user_id` column**, although §7 says "All tables include a `user_id` column". Its `id` plays that role. *Suggestion:* say so explicitly, or rename `id` to `user_id`.
+4. **Database initialisation: "on startup (or first request)".** *Suggestion:* choose startup, in the FastAPI lifespan. It is deterministic, and the background tasks (snapshots, market data) need the DB and the watchlist before any request arrives anyway.
+5. **`OPENROUTER_API_KEY` is marked "Required"**, but mock mode and "development without an API key" are supported goals. *Suggestion:* the app must start and run normally without the key. In that case only `/api/chat` returns a friendly error (or falls back to mock mode).
+
+### 13.2 Open questions: domain logic
+
+6. **Which tickers get priced?** If a user removes a ticker from the watchlist while they still hold a position in it, the price cache stops updating it, and portfolio valuation and P&L break. *Suggestion:* tracked tickers = watchlist ∪ open positions. Removing a held ticker from the watchlist only hides it from the watchlist panel.
+7. **Adding an unknown ticker.** What happens with `POST /api/watchlist {ticker: "ZZZZ"}`? *Already handled in simulator mode:* `GBMSimulator._add_ticker_internal` gives tickers missing from `SEED_PRICES` a random price between $50 and $300 (`simulator.py`). *Still open:* in Massive mode, validate the ticker on add and reject an unknown one with a 400. Also define normalisation: uppercase, trimmed, and something like `^[A-Z.]{1,10}$`.
+8. **Trading a ticker with no cached price yet** (just added, or never seen). *Suggestion:* reject with a 400 "no price available yet" rather than blocking.
+9. **"Daily change %" in the watchlist.** The simulator has no concept of a trading day or open price. *Suggestion:* define it as change since the seed/session start price. For Massive, use the previous close from the snapshot. Add the baseline price to the SSE payload or the watchlist response so the frontend doesn't have to guess.
+10. **Position math, stated explicitly:**
+    - Buy: `new_avg = (old_qty*old_avg + qty*price) / (old_qty + qty)`.
+    - Sell: `avg_cost` unchanged; realized P&L is not tracked (confirm that it is out of scope).
+    - Sell to zero: delete the row. Treat `|qty| < 1e-9` as zero to avoid float leftovers.
+    - Minimum quantity and precision for fractional shares (e.g. > 0, up to 4 decimals)?
+    - Money: round cash to cents on every write, or store REAL unrounded and round only for display?
+11. **`GET /api/portfolio/history`:** snapshots every 30 s grow without bound (~2,900 rows/day). Is there a time range or limit parameter, or downsampling? *Suggestion:* return at most the last N points (e.g. 500), or the last 24 h.
+12. **Header total value "updating live".** Is it computed client-side (positions + cash from `/api/portfolio`, re-valued with SSE prices) or re-fetched? *Suggestion:* client-side recomputation, with `/api/portfolio` re-fetched after every trade or chat action.
+13. **Main chart data source.** There is no historical price endpoint, so the main chart, like the sparklines, can only show data since page load. Confirm that this is acceptable, or add a small server-side ring buffer (e.g. the last 500 ticks per ticker) and a `GET /api/prices/{ticker}/history` endpoint so the charts aren't empty after a reload.
+
+### 13.3 Open questions: chat / LLM
+
+14. **No endpoint to load chat history.** Messages are persisted, but the frontend has no way to show past conversation after a reload. *Suggestion:* add `GET /api/chat/history`, or state that the chat panel starts empty on every load.
+15. **How much history goes into the prompt?** "Recent conversation history" is undefined. *Suggestion:* the last 20 messages.
+16. **Execution order and partial failure** for LLM actions: apply watchlist changes first, then trades in listed order. Each one succeeds or fails independently (no all-or-nothing). Each result (`ok` / `error: reason`) is stored in `actions` and returned to the frontend. Does the LLM get a second call to explain failures, or is the error simply appended to its message? *Suggestion:* append the error and make no second call, which keeps it to one LLM round-trip.
+17. **Chat response shape** sent to the frontend is not specified. *Suggestion:* `{message, trades: [{ticker, side, quantity, price, status, error?}], watchlist_changes: [{ticker, action, status, error?}]}`.
+18. **LLM failure handling:** what does `/api/chat` return on a timeout, invalid JSON, or a missing key? *Suggestion:* HTTP 200 with a fallback assistant message and no actions, so that the UI never breaks.
+19. **Mock mode contract.** The E2E test expects "trade execution appears inline", so the mock has to produce a trade deterministically. *Suggestion:* keyword-based, e.g. a message containing "buy" returns a 1-share AAPL buy, "add X" returns a watchlist add, and anything else returns a fixed text reply. Document this so the test and backend agents agree.
+
+### 13.4 Open questions: infrastructure
+
+20. **SSE cadence in Massive mode.** *Mostly resolved by the existing code:* `stream.py` checks the cache version every 500 ms and sends one message containing all tickers. The simulator bumps the version on every tick, so in practice it already sends every ~500 ms. *Still open:* in Massive mode prices change only every 15 s, so flashes and sparklines will be sparse. Is that acceptable for the real-data mode?
+21. **Missing `.env`.** `docker run --env-file .env` fails if `.env` does not exist. Should the start scripts copy `.env.example` to `.env` on first run?
+22. **Static serving.** Mount `/api` routes before the static mount, and serve `index.html` as the fallback. Since the app is a single page with no client routes, confirm that no SPA fallback routing is needed.
+
+### 13.5 Simplification opportunities (reviewed for viability)
+
+Each proposal was checked against the plan and the existing market-data code. Verdicts: ✅ viable as written · ⚠️ viable with a change · ❌ replace with the alternative given.
+
+- ✅ **Composite primary keys instead of UUIDs** on `watchlist` and `positions`: `PRIMARY KEY (user_id, ticker)` removes a redundant UUID column and the separate UNIQUE constraint. Buying into an existing position becomes a single `INSERT … ON CONFLICT(user_id, ticker) DO UPDATE`. The frontend never uses the row IDs. Keep UUIDs on the append-only tables (`trades`, `portfolio_snapshots`, `chat_messages`). *Requires updating the §7 schema.*
+- ✅ **Drop `docker-compose.yml`** at the root. §4 already marks it optional, and the start/stop scripts cover the "one command" story. `test/docker-compose.test.yml` is a separate file and is unaffected.
+- ⚠️ **E2E without a Playwright container: allow it only as a local shortcut.** Running `npx playwright test` from the host against `http://localhost:8000` iterates faster, but every developer then needs Node and the Playwright browsers installed, and Windows setups vary. *Revised:* keep `test/docker-compose.test.yml` (the official Playwright image, ~15 lines) as the official, reproducible way to run the tests, and document the host run as an optional shortcut.
+- ⚠️ **Charts: one library for the large charts only.** Lightweight Charts stores time in whole seconds, while SSE ticks arrive every ~500 ms. Two ticks can land in the same second, and the second overwrites the first. A chart instance for each of 10+ sparklines is also heavy. *Revised:*
+  - Lightweight Charts for the main ticker chart and the P&L chart.
+  - A plain inline SVG `<polyline>` for sparklines (about 15 lines, no library).
+  - The heatmap either as a hand-built squarified div layout (about 60 lines) or as Recharts `Treemap`.
+- ✅ **Return the updated portfolio from `POST /api/portfolio/trade` and `POST /api/chat`.** This saves a follow-up `GET /api/portfolio` after every action. The header total is still re-valued in the browser on every SSE tick (see #12).
+- ❌ **Snapshot skipping and retention caps: replace them with a query limit.**
+  - Skipping unchanged values backfires: on a fresh start with no positions, the value is a constant $10,000, so almost no snapshots would be recorded. The P&L chart would stay empty, and the E2E check "P&L chart has data points" would fail.
+  - Capping retention solves nothing real: one row every 30 s is about 1M rows a year, which SQLite handles easily.
+
+  *Instead:* always write a snapshot every 30 s and after each trade, and have `GET /api/portfolio/history` return only the latest N rows (e.g. `ORDER BY recorded_at DESC LIMIT 500`).
+- ✅ **Scope the "daily change %" column** to "change since session start" (see #9). The simplest version is frontend-only: remember the first SSE price seen per ticker and compute the change from it. It resets on page reload. If the baseline must survive reloads, add a `session_open` field to `PriceUpdate` (`models.py`) and have `PriceCache` set it on a ticker's first update (`cache.py`).
+- ✅ **Suggested build order for the agents** (revised so that a basic Dockerfile comes early and problems serving the static frontend from FastAPI surface early):
+  1. DB + portfolio/watchlist API
+  2. Frontend shell + SSE watchlist
+  3. Basic Dockerfile: static export served by FastAPI, verified end to end
+  4. Trade bar + positions table
+  5. Chat with the mock first (the E2E tests depend on it), then the real LLM
+  6. Heatmap + P&L chart
+  7. Start/stop scripts
+  8. E2E tests
+
+  This gives a demoable app at every step.
