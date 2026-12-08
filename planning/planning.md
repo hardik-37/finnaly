@@ -1,0 +1,26 @@
+# Suggestions for `PLAN.md`
+
+These are recommendations for the project specification, based on the current `planning/PLAN.md`. Section 13 of that file already lists many useful questions; the points below focus on decisions that would have the greatest effect on implementation and testing.
+
+## Highest priority
+
+1. **Reconcile the plan with the current checkout.** `PLAN.md` and `MARKET_DATA_SUMMARY.md` describe a completed market data backend, but the current working tree has the `backend/` files deleted. Decide whether they are being restored or rebuilt before assigning work. Update the summary and build order to reflect the actual source tree.
+2. **Define one API and SSE contract before building the UI.** Specify example JSON for portfolio, trade, watchlist, price events, chat, and error responses. In particular, decide whether each SSE event contains one ticker or a batch: section 6 says one ticker per event, while section 13 describes a batch of all tickers. Include UTC timestamp format, price units, whether a cached price can be absent, and how the frontend receives an initial price snapshot after reconnecting.
+3. **Make trade execution atomic.** Validate ticker, finite positive quantity, available price, cash or holdings, and then update cash, position, trade log, and post-trade snapshot in one SQLite transaction. Handle two requests arriving together so both cannot spend the same cash or sell the same shares. Reuse this exact service for manual and AI trades.
+4. **Set a numeric policy.** SQLite `REAL` and fractional shares can accumulate rounding errors. Prefer integer cents for cash and trade prices, plus a fixed share precision (for example, four decimal places); or document a decimal arithmetic policy and its storage format. State how a fractional-share trade at a sub-cent total is rounded and how much cash is actually debited.
+5. **Constrain AI actions to explicit user intent.** The plan says the assistant may manage the watchlist proactively and execute trades automatically. Clarify that it can suggest actions freely, but only emits executable actions when the user's latest message requests or clearly accepts them. Treat ticker names, prior chat, and market data as untrusted context. Validate every generated action server-side, cap the number and size of actions per response, and return the actual execution results separately from the model's prose.
+6. **Prevent duplicate AI trades on retries.** A browser retry or repeated `POST /api/chat` can execute the same order twice. Add a client-generated request ID and a uniqueness constraint or request ledger, then return the stored result for a repeated ID. Use the same idea for manual trade submission if the UI permits retrying after a timeout.
+
+## Scope and behavior
+
+7. **Define the market-data mode visibly.** Label simulated prices and virtual money in the UI. In Massive mode, show the source and last update time, and define what happens when the market is closed, the API is rate-limited, or a price becomes stale. A stale or unavailable price should block an order rather than silently fill at an old price. Verify the provider's current API limits before fixing the polling interval in the specification.
+8. **Specify portfolio chart semantics.** Record an initial $10,000 snapshot during database seeding so the chart has a baseline immediately. Decide whether the chart shows total account value or profit/loss relative to the starting balance; `portfolio_snapshots.total_value` supports the former directly. If it is labeled “P&L,” derive and display the difference clearly.
+9. **Define refresh and retention boundaries.** Section 13's `LIMIT 500` is a useful response bound, but 500 samples at 30 seconds cover only about four hours. Pick an intended visible period and either downsample older snapshots or offer a time-range query. Add an index on `(user_id, recorded_at)` if querying snapshots by user and time.
+10. **Choose error semantics that the UI can handle.** For provider timeouts or malformed LLM output, use a non-success HTTP status and a stable error body; show a friendly message in the chat UI. HTTP 200 should mean the chat request succeeded. For a valid model response whose individual actions fail validation, return per-action failures without claiming those trades happened.
+11. **Make the first-run path genuinely one command.** The plan promises an immediate launch, but `docker run --env-file .env` requires a file and the README requires manual setup. Provide a working simulator and mock-chat path without any API key, or explicitly narrow the first-launch promise. Keep the real LLM as an optional configuration step.
+
+## Delivery checks
+
+- Write a short acceptance contract for each vertical slice: startup, first price, watchlist change, manual trade, chart, mock chat, real chat, and restart with persistent data.
+- Add integration tests for concurrent buys, repeated request IDs, missing/stale prices, a held ticker removed from the watchlist, and restart with existing SQLite data. These cover failures that component tests cannot catch.
+- Resolve the existing section 13 decisions in the main specification before parallel implementation, then keep section 13 as a decision log or remove settled questions. This prevents different parts of the plan from giving conflicting instructions.
